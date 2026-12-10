@@ -15,13 +15,14 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from dotenv import load_dotenv
 import uvicorn
 import pykakasi
 
 from .pipeline import TranscriptionWorker
 from .source import APPLE_HOSTS, APPLE_SHOW_ID, POCKET_PATH
 from .store import EpisodeStore
-from .translation import ensure_chatgpt_login
+from .translation import TranslationSettings
 
 
 PACKAGE_DIR = Path(__file__).parent
@@ -208,6 +209,7 @@ def create_app(data_dir: Path, worker: TranscriptionWorker | None = None) -> Fas
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(description="Run Kikitori, the local podcast transcriber")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -215,7 +217,11 @@ def main() -> None:
         "--data-dir", type=Path, default=Path(os.environ.get("PODCAST_TRANSCRIBER_DATA_DIR", "data"))
     )
     args = parser.parse_args()
-    ensure_chatgpt_login()
+    try:
+        settings = TranslationSettings.from_env()
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"English translation: {settings.describe()}", flush=True)
     uvicorn.run(create_app(args.data_dir), host=args.host, port=args.port)
 
 

@@ -3,6 +3,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import time
 
+import pytest
+
 from kikitori.pipeline import TranscriptionWorker
 from kikitori.source import SourceInfo
 from kikitori.store import EpisodeStore
@@ -124,13 +126,18 @@ def test_translation_failure_preserves_japanese_for_retry(tmp_path):
         raise RuntimeError("Translation unavailable")
 
     make_worker(store, model, translator=fail_translation).process(episode.id)
-    failed = store.get(episode.id)
-    assert failed.stage == "failed"
-    assert failed.ja_json_filename
-    original = store.artifact_path(episode.id, failed.ja_json_filename).read_bytes()
+    japanese_only = store.get(episode.id)
+    assert japanese_only.stage == "complete"
+    assert japanese_only.error is None
+    assert japanese_only.translation_error == "English translation failed: Translation unavailable"
+    assert japanese_only.ja_text_filename
+    assert japanese_only.en_json_filename is None
+    original = store.artifact_path(episode.id, japanese_only.ja_json_filename).read_bytes()
     make_worker(store, model).process(episode.id)
     saved = store.get(episode.id)
     assert saved.stage == "complete"
+    assert saved.translation_error is None
+    assert saved.en_json_filename
     assert len(model.calls) == 1
     assert store.artifact_path(episode.id, saved.ja_json_filename).read_bytes() == original
 
@@ -157,7 +164,8 @@ def test_saved_japanese_is_translated_passage_by_passage_without_audio(tmp_path)
         {"start": segment["start"], "end": segment["end"], "text": translations[segment["text"]]}
         for segment in japanese
     ]
-    assert saved.translation_method == "chatgpt-gpt-6-luna-ja-en-v1"
+    assert saved.translation_method == "custom-ja-en-v1"
+    assert saved.translation_error is None
 
 
 def test_pipeline_batches_nonempty_passages_and_keeps_alignment(tmp_path):
@@ -194,7 +202,8 @@ def test_pipeline_batches_nonempty_passages_and_keeps_alignment(tmp_path):
     ]
 
 
-def test_retry_reuses_successful_translation_batches(tmp_path):
+@pytest.mark.parametrize("method_changed", [False, True])
+def test_retry_reuses_successful_translation_batches_from_the_same_method(tmp_path, method_changed):
     store = EpisodeStore(tmp_path)
     episode = store.create("https://example.com/episode")
     japanese = [
@@ -212,27 +221,58 @@ def test_retry_reuses_successful_translation_batches(tmp_path):
         def translate_many(self, texts, context=None):
             self.batches.append(texts)
             if self.fail_second_batch and len(self.batches) == 2:
-                raise RuntimeError("ChatGPT temporarily unavailable")
+                raise RuntimeError("Translator temporarily unavailable")
             return [f"English {text}" for text in texts]
 
     translator = BatchTranslator()
     def no_download(*args):
         raise AssertionError("Translation must reuse saved Japanese")
     make_worker(store, FakeModel(), resolver=no_download, translator=translator).process(episode.id)
-    assert store.get(episode.id).stage == "failed"
+    interrupted = store.get(episode.id)
+    assert interrupted.stage == "complete"
+    assert interrupted.translation_error == "English translation failed: Translator temporarily unavailable"
+    assert interrupted.en_json_filename is None
 
-    partial_path = store.artifact_path(episode.id, "transcript_en.partial.json")
-    partial = json.loads(partial_path.read_text())
-    partial["translation_method"] = "deepl-ja-en-v1"
-    partial_path.write_text(json.dumps(partial))
+    if method_changed:
+        partial_path = store.artifact_path(episode.id, "transcript_en.partial.json")
+        partial = json.loads(partial_path.read_text())
+        partial["translation_method"] = "deepl-ja-en-v1"
+        partial_path.write_text(json.dumps(partial))
 
     translator.fail_second_batch = False
     make_worker(store, FakeModel(), resolver=no_download, translator=translator).process(episode.id)
 
-    assert store.get(episode.id).stage == "complete"
-    assert translator.batches == [
-        [f"日本語{index}" for index in range(50)],
-        ["日本語50"],
-        [f"日本語{index}" for index in range(50)],
-        ["日本語50"],
-    ]
+    saved = store.get(episode.id)
+    assert saved.stage == "complete"
+    assert saved.translation_error is None
+    first_batch = [f"日本語{index}" for index in range(50)]
+    retried = [first_batch, ["日本語50"]] if method_changed else [["日本語50"]]
+    assert translator.batches == [first_batch, ["日本語50"], *retried]
+
+
+def test_episode_finishes_japanese_only_when_translation_is_off(tmp_path):
+    store = EpisodeStore(tmp_path)
+    episode = store.create("https://example.com/episode")
+    stages = []
+    original_update = store.update
+
+    def recording_update(episode_id, **fields):
+        if "stage" in fields:
+            stages.append(fields["stage"])
+        return original_update(episode_id, **fields)
+
+    store.update = recording_update
+    worker = TranscriptionWorker(
+        store,
+        model_factory=FakeModel,
+        resolver=fake_resolve,
+        downloader=fake_download,
+        translator_factory=lambda: None,
+    )
+    worker.process(episode.id)
+
+    saved = store.get(episode.id)
+    assert stages == ["resolving", "downloading", "transcribing", "complete"]
+    assert saved.ja_json_filename and saved.ja_text_filename
+    assert saved.en_json_filename is None
+    assert "KIKITORI_TRANSLATOR" in saved.translation_error

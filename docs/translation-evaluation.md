@@ -1,6 +1,6 @@
 # Japanese transcript translation evaluation
 
-This is a historical evaluation of DeepL and local translation options. The app now uses GPT-6 Luna; that change has not been evaluated in this document.
+This is a historical evaluation of DeepL and local translation options. The app now translates with Claude or a local OpenAI-compatible model server; neither setup has been evaluated in this document.
 
 **Date:** 2026-10-13  
 **Episode excerpt:** *Ep.6 日本の会社にはクビがない！？ | Japanese Companies Don't Fire People?!*  

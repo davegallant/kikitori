@@ -225,3 +225,25 @@ def test_rebuild_translation_requires_saved_japanese(tmp_path):
         response = client.post(f"/episodes/{episode.id}/retranslate")
     assert response.status_code == 409
     assert worker.submitted == []
+
+
+def test_japanese_only_episode_explains_missing_english(tmp_path):
+    store = EpisodeStore(tmp_path)
+    episode = store.create("https://example.com/episode.mp3")
+    store.artifact_path(episode.id, "transcript_ja.json").write_text(
+        json.dumps([{"start": 0.0, "end": 1.0, "text": "こんにちは", "words": []}])
+    )
+    store.update(
+        episode.id,
+        stage="complete",
+        ja_json_filename="transcript_ja.json",
+        translation_error="English translation is off.",
+    )
+    with TestClient(create_app(tmp_path, RecordingWorker())) as client:
+        page = client.get(f"/episodes/{episode.id}")
+        english = client.get(f"/episodes/{episode.id}/transcript/en")
+    assert "English translation is off." in page.text
+    assert "older English translation" not in page.text
+    assert "Download English" not in page.text
+    assert "Rebuild English translation" in page.text
+    assert english.status_code == 404

@@ -8,7 +8,9 @@
       <a href="{{ episode.source_url }}" target="_blank" rel="noopener noreferrer" title="{{ episode.source_url }}">Original URL ↗</a>
       {% if episode.stage == 'complete' %}
         <a href="/episodes/{{ episode.id }}/transcript/ja">Download Japanese</a>
-        <a href="/episodes/{{ episode.id }}/transcript/en">Download English</a>
+        {% if episode.en_text_filename %}
+          <a href="/episodes/{{ episode.id }}/transcript/en">Download English</a>
+        {% endif %}
         {% if episode.ja_json_filename %}
           <form action="/episodes/{{ episode.id }}/retranslate" method="post"><button class="action-button" type="submit">Rebuild English translation</button></form>
         {% endif %}
@@ -36,7 +38,9 @@
       <div><strong>Processing episode</strong><p>Current step: <span id="stage-label">{{ episode.stage|capitalize }}</span>. You can leave this page and come back later.</p></div>
     </div>
   {% else %}
-    {% if not episode.translation_method %}
+    {% if episode.translation_error %}
+      <p class="translation-note" role="status">{{ episode.translation_error }}{% if episode.en_json_filename %} The English shown is from an earlier translation.{% endif %}</p>
+    {% elif episode.en_json_filename and not episode.translation_method %}
       <p class="translation-note">This episode uses an older English translation that may not line up. Rebuild English translation to align it with each Japanese passage.</p>
     {% endif %}
     <section class="transcript-column" aria-label="Japanese transcript with English translation">

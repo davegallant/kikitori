@@ -16,9 +16,21 @@ Install [Nix](https://nixos.org/download/) with flakes enabled and [just](https:
 just dev
 ```
 
-Open [http://127.0.0.1:8765](http://127.0.0.1:8765). On first launch, follow the ChatGPT login prompt in the terminal. Transcription runs locally with Whisper; translation uses your ChatGPT plan through LiteLLM. Audio stays on your machine, while Japanese transcript text is sent for translation. Processing can take several minutes.
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Transcription runs locally with Whisper, and processing can take several minutes. English translation is off until you choose a translator (see below).
 
 The app listens only on your machine by default. Use `just dev 8766` to choose another port.
+
+## Translation
+
+Set `KIKITORI_TRANSLATOR` in the environment or in a `.env` file, then restart:
+
+| Value | Translator | Setup |
+| --- | --- | --- |
+| `claude` | Claude API, default model `claude-opus-5-5` | `ant auth login`, or set `ANTHROPIC_API_KEY` |
+| `local` | Any OpenAI-compatible server, default `qwen3:8b` at `http://127.0.0.1:11434/v1` (Ollama) | e.g. `ollama pull qwen3:8b` |
+| `none` (default) | No English | |
+
+Override the model with `KIKITORI_TRANSLATION_MODEL` and the local server with `KIKITORI_LOCAL_LLM_URL`. With `claude`, Japanese transcript text is sent to Anthropic; with `local`, everything stays on your machine. If translation is off or fails, the episode still finishes with its Japanese transcript, and **Rebuild English translation** adds the English later without transcribing again.
 
 ## Library
 

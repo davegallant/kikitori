@@ -11,12 +11,18 @@ from uuid import uuid4
 from .source import download_audio, resolve_source, safe_http_client
 from .store import EpisodeStore
 from .translation import (
-    ChatGPTTranslator,
+    BatchTranslator,
     MAX_TRANSLATION_ITEMS,
     MAX_TRANSLATION_REQUEST_BYTES,
-    TRANSLATION_METHOD,
     bounded_context,
     translation_request_size,
+    translator_from_env,
+)
+
+
+NO_TRANSLATOR_MESSAGE = (
+    "English translation is off. Set KIKITORI_TRANSLATOR to claude or local, "
+    "restart Kikitori, then rebuild the English translation."
 )
 
 
@@ -61,7 +67,7 @@ class TranscriptionWorker:
         resolver: Callable = resolve_source,
         downloader: Callable = download_audio,
         max_bytes: int = 500_000_000,
-        translator_factory: Callable = ChatGPTTranslator,
+        translator_factory: Callable = translator_from_env,
     ):
         self.store = store
         self.model_factory = model_factory
@@ -71,6 +77,7 @@ class TranscriptionWorker:
         self._model = None
         self.translator_factory = translator_factory
         self._translator = None
+        self._translator_loaded = False
         self._queue: Queue[str | None] = Queue()
         self._pending: set[str] = set()
         self._lock = Lock()
@@ -124,6 +131,12 @@ class TranscriptionWorker:
             self._model = self.model_factory()
         return self._model
 
+    def _translator_instance(self):
+        if not self._translator_loaded:
+            self._translator = self.translator_factory()
+            self._translator_loaded = True
+        return self._translator
+
     def process(self, episode_id: str) -> None:
         episode = self.store.get(episode_id)
         if episode is None:
@@ -171,105 +184,122 @@ class TranscriptionWorker:
             _write_atomic(self.store.artifact_path(episode_id, "transcript_ja.txt"),
                           "".join(f"[{_timestamp(item['start'])}] {item['text']}\n" for item in ja_data))
             self.store.update(episode_id, ja_text_filename="transcript_ja.txt")
+        except Exception as exc:
+            self.store.update(episode_id, stage="failed", error=str(exc) or type(exc).__name__)
+            return
+        try:
+            translator = self._translator_instance()
+            if translator is None:
+                self._finish_japanese_only(episode_id, NO_TRANSLATOR_MESSAGE)
+                return
             self.store.update(episode_id, stage="translating")
-            if self._translator is None:
-                self._translator = self.translator_factory()
-            ja_fingerprint = hashlib.sha256(
-                json.dumps(
-                    {"title": episode.title, "japanese": ja_data},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest()
-            partial_path = self.store.artifact_path(episode_id, "transcript_en.partial.json")
-            partial = None
-            if partial_path.is_file():
-                try:
-                    saved_partial = json.loads(partial_path.read_text(encoding="utf-8"))
-                    saved_translations = saved_partial["translations"]
-                    if (
-                        saved_partial["translation_method"] == TRANSLATION_METHOD
-                        and
-                        saved_partial["japanese_sha256"] == ja_fingerprint
-                        and isinstance(saved_translations, list)
-                        and len(saved_translations) == len(ja_data)
-                        and all(
-                            (not segment["text"].strip() and value == "")
-                            or (segment["text"].strip() and (value is None or (isinstance(value, str) and bool(value.strip()))))
-                            for segment, value in zip(ja_data, saved_translations)
-                        )
-                    ):
-                        partial = saved_translations
-                except (KeyError, TypeError, ValueError):
-                    pass
-            if partial is None:
-                partial = ["" if not item["text"].strip() else None for item in ja_data]
+            self._translate(episode_id, ja_data, translator)
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            self._finish_japanese_only(episode_id, f"English translation failed: {detail}")
 
-            def save_partial():
-                _write_atomic(partial_path, json.dumps({
-                    "translation_method": TRANSLATION_METHOD,
-                    "japanese_sha256": ja_fingerprint,
-                    "translations": partial,
-                }, ensure_ascii=False) + "\n")
+    def _finish_japanese_only(self, episode_id: str, message: str) -> None:
+        """Complete with the saved Japanese; any earlier English stays until a rebuild succeeds."""
+        self.store.update(episode_id, stage="complete", error=None, translation_error=message)
 
-            pending = [index for index, translation in enumerate(partial) if translation is None]
-            context = (
-                f"Episode title: {episode.title}\nJapanese transcript:\n"
-                + "\n".join(segment["text"] for segment in ja_data if segment["text"].strip())
-            )
-            context = bounded_context(context)
-            if hasattr(self._translator, "translate_many"):
-                while pending:
-                    indexes = []
-                    candidate_texts = []
-                    for index in pending:
-                        candidate_texts.append(ja_data[index]["text"])
-                        if (
-                            len(candidate_texts) > MAX_TRANSLATION_ITEMS
-                            or translation_request_size(candidate_texts, context) > MAX_TRANSLATION_REQUEST_BYTES
-                        ):
-                            candidate_texts.pop()
-                            break
-                        indexes.append(index)
-                    if not indexes:
-                        raise ValueError("A Japanese passage exceeds the translation request size limit")
-                    pending = pending[len(indexes):]
-                    translated = self._translator.translate_many(
-                        candidate_texts, context=context
+    def _translate(self, episode_id: str, ja_data: list[dict], translator) -> None:
+        episode = self.store.get(episode_id)
+        method = getattr(translator, "method", BatchTranslator.method)
+        ja_fingerprint = hashlib.sha256(
+            json.dumps(
+                {"title": episode.title, "japanese": ja_data},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        partial_path = self.store.artifact_path(episode_id, "transcript_en.partial.json")
+        partial = None
+        if partial_path.is_file():
+            try:
+                saved_partial = json.loads(partial_path.read_text(encoding="utf-8"))
+                saved_translations = saved_partial["translations"]
+                if (
+                    saved_partial["translation_method"] == method
+                    and
+                    saved_partial["japanese_sha256"] == ja_fingerprint
+                    and isinstance(saved_translations, list)
+                    and len(saved_translations) == len(ja_data)
+                    and all(
+                        (not segment["text"].strip() and value == "")
+                        or (segment["text"].strip() and (value is None or (isinstance(value, str) and bool(value.strip()))))
+                        for segment, value in zip(ja_data, saved_translations)
                     )
-                    if len(translated) != len(indexes):
-                        raise ValueError("Translation returned an invalid number of passages")
-                    for index, text in zip(indexes, translated):
-                        text = text.strip()
-                        if not text:
-                            raise ValueError("Translation returned an empty passage")
-                        partial[index] = text
-                    save_partial()
-            else:
+                ):
+                    partial = saved_translations
+            except (KeyError, TypeError, ValueError):
+                pass
+        if partial is None:
+            partial = ["" if not item["text"].strip() else None for item in ja_data]
+
+        def save_partial():
+            _write_atomic(partial_path, json.dumps({
+                "translation_method": method,
+                "japanese_sha256": ja_fingerprint,
+                "translations": partial,
+            }, ensure_ascii=False) + "\n")
+
+        pending = [index for index, translation in enumerate(partial) if translation is None]
+        context = (
+            f"Episode title: {episode.title}\nJapanese transcript:\n"
+            + "\n".join(segment["text"] for segment in ja_data if segment["text"].strip())
+        )
+        context = bounded_context(context)
+        if hasattr(translator, "translate_many"):
+            while pending:
+                indexes = []
+                candidate_texts = []
                 for index in pending:
-                    text = self._translator(ja_data[index]["text"]).strip()
+                    candidate_texts.append(ja_data[index]["text"])
+                    if (
+                        len(candidate_texts) > MAX_TRANSLATION_ITEMS
+                        or translation_request_size(candidate_texts, context) > MAX_TRANSLATION_REQUEST_BYTES
+                    ):
+                        candidate_texts.pop()
+                        break
+                    indexes.append(index)
+                if not indexes:
+                    raise ValueError("A Japanese passage exceeds the translation request size limit")
+                pending = pending[len(indexes):]
+                translated = translator.translate_many(
+                    candidate_texts, context=context
+                )
+                if len(translated) != len(indexes):
+                    raise ValueError("Translation returned an invalid number of passages")
+                for index, text in zip(indexes, translated):
+                    text = text.strip()
                     if not text:
                         raise ValueError("Translation returned an empty passage")
                     partial[index] = text
-                    save_partial()
-            en_data = [
-                {"start": segment["start"], "end": segment["end"], "text": translation or ""}
-                for segment, translation in zip(ja_data, partial)
-            ]
+                save_partial()
+        else:
+            for index in pending:
+                text = translator(ja_data[index]["text"]).strip()
+                if not text:
+                    raise ValueError("Translation returned an empty passage")
+                partial[index] = text
+                save_partial()
+        en_data = [
+            {"start": segment["start"], "end": segment["end"], "text": translation or ""}
+            for segment, translation in zip(ja_data, partial)
+        ]
 
-            artifacts = {
-                "en_json_filename": ("transcript_en.json", json.dumps(en_data, ensure_ascii=False, indent=2) + "\n"),
-                "en_text_filename": ("transcript_en.txt", "".join(f"[{_timestamp(item['start'])}] {item['text']}\n" for item in en_data)),
-            }
-            for filename, content in artifacts.values():
-                _write_atomic(self.store.artifact_path(episode_id, filename), content)
-            self.store.update(
-                episode_id,
-                stage="complete",
-                error=None,
-                translation_method=TRANSLATION_METHOD,
-                **{field: filename for field, (filename, _) in artifacts.items()},
-            )
-            partial_path.unlink(missing_ok=True)
-        except Exception as exc:
-            self.store.update(episode_id, stage="failed", error=str(exc) or type(exc).__name__)
+        artifacts = {
+            "en_json_filename": ("transcript_en.json", json.dumps(en_data, ensure_ascii=False, indent=2) + "\n"),
+            "en_text_filename": ("transcript_en.txt", "".join(f"[{_timestamp(item['start'])}] {item['text']}\n" for item in en_data)),
+        }
+        for filename, content in artifacts.values():
+            _write_atomic(self.store.artifact_path(episode_id, filename), content)
+        self.store.update(
+            episode_id,
+            stage="complete",
+            error=None,
+            translation_error=None,
+            translation_method=method,
+            **{field: filename for field, (filename, _) in artifacts.items()},
+        )
+        partial_path.unlink(missing_ok=True)

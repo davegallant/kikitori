@@ -31,6 +31,7 @@ class Episode:
     ja_text_filename: str | None
     en_text_filename: str | None
     translation_method: str | None = None
+    translation_error: str | None = None
 
 
 class EpisodeStore:
