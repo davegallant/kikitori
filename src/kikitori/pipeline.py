@@ -21,7 +21,7 @@ from .translation import (
 
 
 NO_TRANSLATOR_MESSAGE = (
-    "English translation is off. Set KIKITORI_TRANSLATOR to claude or local, "
+    "English translation is off. Set KIKITORI_TRANSLATOR to claude-code, claude, or local, "
     "restart Kikitori, then rebuild the English translation."
 )
 

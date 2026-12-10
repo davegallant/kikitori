@@ -1,9 +1,12 @@
-"""Context-aware Japanese-to-English translation through Claude or a local LLM server."""
+"""Context-aware Japanese-to-English translation through Claude Code, Claude, or a local LLM server."""
 
 from dataclasses import dataclass
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 from typing import Mapping
 
 import httpx
@@ -13,7 +16,8 @@ MAX_TRANSLATION_ITEMS = 50
 MAX_TRANSLATION_REQUEST_BYTES = 128 * 1024
 MAX_TRANSLATION_CONTEXT_BYTES = 32 * 1024
 
-BACKENDS = ("claude", "local")
+BACKENDS = ("claude-code", "claude", "local")
+DEFAULT_CLAUDE_CODE_MODEL = "sonnet"
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 DEFAULT_LOCAL_MODEL = "qwen3:8b"
 DEFAULT_LOCAL_URL = "http://127.0.0.1:11434/v1"
@@ -135,6 +139,58 @@ class ClaudeTranslator(BatchTranslator):
         return "".join(block.text for block in message.content if block.type == "text")
 
 
+class ClaudeCodeTranslator(BatchTranslator):
+    """Translate with headless Claude Code, which runs on a Claude subscription such as Pro."""
+
+    name = "Claude Code"
+    # API credentials would make Claude Code bill per token instead of using the subscription.
+    _API_CREDENTIALS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+
+    def __init__(self, model: str = DEFAULT_CLAUDE_CODE_MODEL, command: str | None = None,
+                 run=subprocess.run, timeout: float = 900):
+        self.command = command or shutil.which("claude")
+        if not self.command:
+            raise RuntimeError("Claude Code is not installed: the claude command was not found")
+        self.model = model
+        self.method = f"claude-code:{model}:ja-en-v1"
+        self._run = run
+        self._timeout = timeout
+
+    def _complete(self, texts: list[str], context: str) -> str:
+        environment = {
+            key: value for key, value in os.environ.items() if key not in self._API_CREDENTIALS
+        }
+        with tempfile.TemporaryDirectory(prefix="kikitori-claude-") as workdir:
+            try:
+                completed = self._run(
+                    [
+                        self.command, "--print",
+                        "--model", self.model,
+                        "--safe-mode",
+                        "--tools", "",
+                        "--no-session-persistence",
+                        "--output-format", "json",
+                        "--system-prompt", SYSTEM_PROMPT,
+                        "--json-schema", json.dumps(TRANSLATIONS_SCHEMA),
+                    ],
+                    input=json.dumps({"context": context, "passages": texts}, ensure_ascii=False),
+                    capture_output=True, text=True, encoding="utf-8",
+                    cwd=workdir, env=environment, timeout=self._timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("Claude Code did not finish translating in time") from exc
+        try:
+            result = json.loads(completed.stdout)
+        except json.JSONDecodeError:
+            result = None
+        if not isinstance(result, dict) or completed.returncode != 0 or result.get("is_error"):
+            detail = (result or {}).get("result") if isinstance(result, dict) else None
+            detail = detail or completed.stderr.strip() or completed.stdout.strip()
+            raise RuntimeError(f"Claude Code could not translate: {detail or 'unknown error'}")
+        output = result.get("structured_output")
+        return json.dumps(output, ensure_ascii=False) if output is not None else result.get("result") or ""
+
+
 class LocalTranslator(BatchTranslator):
     """Translate through an OpenAI-compatible chat server such as Ollama or llama.cpp."""
 
@@ -189,9 +245,13 @@ class TranslationSettings:
             return cls(None)
         if backend not in BACKENDS:
             raise ValueError(
-                f"KIKITORI_TRANSLATOR must be claude, local, or none, not {backend!r}"
+                f"KIKITORI_TRANSLATOR must be claude-code, claude, local, or none, not {backend!r}"
             )
-        default_model = DEFAULT_CLAUDE_MODEL if backend == "claude" else DEFAULT_LOCAL_MODEL
+        default_model = {
+            "claude-code": DEFAULT_CLAUDE_CODE_MODEL,
+            "claude": DEFAULT_CLAUDE_MODEL,
+            "local": DEFAULT_LOCAL_MODEL,
+        }[backend]
         model = environ.get("KIKITORI_TRANSLATION_MODEL", "").strip() or default_model
         base_url = None
         if backend == "local":
@@ -199,6 +259,8 @@ class TranslationSettings:
         return cls(backend, model, base_url)
 
     def create(self) -> BatchTranslator | None:
+        if self.backend == "claude-code":
+            return ClaudeCodeTranslator(self.model)
         if self.backend == "claude":
             return ClaudeTranslator(self.model)
         if self.backend == "local":
@@ -206,11 +268,13 @@ class TranslationSettings:
         return None
 
     def describe(self) -> str:
+        if self.backend == "claude-code":
+            return f"Claude Code on your Claude subscription ({self.model})"
         if self.backend == "claude":
-            return f"Claude ({self.model})"
+            return f"Claude API ({self.model})"
         if self.backend == "local":
             return f"local model {self.model} at {self.base_url}"
-        return "off; set KIKITORI_TRANSLATOR=claude or local to add English"
+        return "off; set KIKITORI_TRANSLATOR=claude-code, claude, or local to add English"
 
 
 def translator_from_env() -> BatchTranslator | None:

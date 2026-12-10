@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from kikitori.translation import (
+    ClaudeCodeTranslator,
     ClaudeTranslator,
     LocalTranslator,
     TranslationSettings,
@@ -178,3 +179,62 @@ def test_settings_choose_backend_model_and_url():
 def test_settings_reject_unknown_backend():
     with pytest.raises(ValueError, match="KIKITORI_TRANSLATOR"):
         TranslationSettings.from_env({"KIKITORI_TRANSLATOR": "chatgpt"})
+
+
+def fake_claude_code(stdout, returncode=0, stderr=""):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append({"command": command, **kwargs})
+        payload = stdout(json.loads(kwargs["input"])) if callable(stdout) else stdout
+        return SimpleNamespace(returncode=returncode, stdout=payload, stderr=stderr)
+
+    return run, calls
+
+
+def test_claude_code_translator_uses_subscription_without_tools_or_api_keys(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "token")
+    monkeypatch.setenv("ANTHROPIC_MODEL", "claude-haiku-5-5")
+    run, calls = fake_claude_code(lambda request: json.dumps({
+        "is_error": False,
+        "result": "",
+        "structured_output": {"translations": [f"English {p}" for p in request["passages"]]},
+    }))
+    translator = ClaudeCodeTranslator(command="/bin/claude", run=run)
+
+    assert translator.translate_many(["一", "二"], context="Numbers") == ["English 一", "English 二"]
+    call = calls[0]
+    command = call["command"]
+    assert command[:2] == ["/bin/claude", "--print"]
+    assert command[command.index("--model") + 1] == "sonnet"
+    assert command[command.index("--tools") + 1] == ""
+    assert "--safe-mode" in command and "--no-session-persistence" in command
+    assert json.loads(command[command.index("--json-schema") + 1])["required"] == ["translations"]
+    assert json.loads(call["input"]) == {"context": "Numbers", "passages": ["一", "二"]}
+    assert "ANTHROPIC_API_KEY" not in call["env"]
+    assert "ANTHROPIC_AUTH_TOKEN" not in call["env"]
+    assert translator.method == "claude-code:sonnet:ja-en-v1"
+
+
+def test_claude_code_translator_reports_errors_such_as_usage_limits():
+    run, _ = fake_claude_code(
+        json.dumps({"is_error": True, "result": "Claude usage limit reached"}), returncode=1
+    )
+
+    with pytest.raises(RuntimeError, match="usage limit"):
+        ClaudeCodeTranslator(command="/bin/claude", run=run).translate_many(["一"])
+
+
+def test_claude_code_translator_requires_the_claude_command(monkeypatch):
+    monkeypatch.setattr("kikitori.translation.shutil.which", lambda name: None)
+
+    with pytest.raises(RuntimeError, match="not installed"):
+        ClaudeCodeTranslator()
+
+
+def test_settings_choose_claude_code_with_sonnet_by_default():
+    settings = TranslationSettings.from_env({"KIKITORI_TRANSLATOR": "claude-code"})
+
+    assert (settings.backend, settings.model) == ("claude-code", "sonnet")
+    assert "subscription" in settings.describe()
